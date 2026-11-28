@@ -8,12 +8,15 @@ If you _do_ want a dashboard, scheduling, per-library quality settings, and a hi
 
 `transcode.sh` recursively scans a media folder and:
 
-* Skips files that are already HEVC/H.265
+* Skips files that are already HEVC/H.265 or AV1/VP9
+* Never touches sources it would degrade: 10-bit, HDR/Dolby Vision, interlaced, or larger than 1080p
+* Skips files modified in the last hour (may still be importing)
 * Encodes other video files to HEVC using Apple VideoToolbox hardware acceleration
 * Tries hardware decoding first and falls back to software decoding when needed
 * Keeps the original resolution
 * Copies audio tracks, subtitles, chapters, attachments, and metadata
-* Replaces the original only after verifying the output
+* Replaces the original only after verifying the output (duration, streams, a full
+  software decode of the new video with a frame count, and an unchanged source)
 * Keeps the original when the transcoded file is not smaller
 * Shows separate scanning, transcoding, and per-file encode progress with relative paths
 
@@ -41,10 +44,11 @@ transcodes one combined queue:
 ./transcode.sh "/Volumes/YourNAS/Movies" "/Volumes/YourNAS/Shows"
 ```
 
-The default quality setting is `70`. Override it for a specific run with:
+The default quality setting is `80` (near-transparent on 1080p remuxes; 65-70
+visibly smeared grain). Override it for a specific run with:
 
 ```bash
-QUALITY=65 ./transcode.sh "/Volumes/YourNAS/Media"
+QUALITY=75 ./transcode.sh "/Volumes/YourNAS/Media"
 ```
 
 ## Trying it on a single file

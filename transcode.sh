@@ -2,7 +2,14 @@
 set -u
 
 # Apple VideoToolbox quality scale: higher = better quality and larger files.
-QUALITY="${QUALITY:-70}"
+# 80 measured near-transparent on 1080p Blu-ray remuxes (VMAF ~97-98, grainy
+# film included); 65-70 visibly smeared grain and dark scenes. Files where 80
+# is not smaller than the source are kept untouched anyway.
+QUALITY="${QUALITY:-80}"
+
+# Maximum keyframe interval in frames (~5 s at 23.976 fps). Without it ffmpeg's
+# default of 12 put a keyframe every 0.5 s, wasting ~15-20% of the bits.
+GOP_FRAMES="${GOP_FRAMES:-120}"
 
 # Width of the terminal progress bar.
 BAR_WIDTH="${BAR_WIDTH:-32}"
@@ -133,7 +140,7 @@ smt_cleanup_on_signal() {
   # remove the half-written sidecar before exiting.
   pkill -P $$ 2>/dev/null
   [[ -n "$CURRENT_TEMP" ]] && rm -f "$CURRENT_TEMP"
-  [[ -n "$CURRENT_ERROR_LOG" ]] && rm -f "$CURRENT_ERROR_LOG"
+  [[ -n "$CURRENT_ERROR_LOG" ]] && rm -f "$CURRENT_ERROR_LOG" "$CURRENT_ERROR_LOG.verify"
   exit 143
 }
 
@@ -220,6 +227,37 @@ unmuxable_stream_indices() {
     -of csv=p=0 \
     "$1" 2>/dev/null |
     awk -F',' '$2 == "unknown" { print $1 }'
+}
+
+# Print why a (non-HEVC) source must NOT be re-encoded, or nothing if it is
+# safe. The encode is a plain 8-bit SDR 4:2:0 progressive HEVC encode, so
+# anything else would be degraded: 10-bit/4:2:2 gets banding, HDR10/HLG/Dolby
+# Vision loses its metadata and tone, interlaced video gets its fields baked in
+# as progressive frames, >1080p is out of scope, and AV1/VP9 are already as
+# efficient as HEVC (re-encoding only adds generation loss).
+unsafe_source_reason() {
+  ffprobe \
+    -v error \
+    -select_streams V:0 \
+    -show_entries stream=codec_name,width,height,pix_fmt,color_transfer,color_primaries,field_order:stream_side_data=side_data_type \
+    -of default=noprint_wrappers=1 \
+    "$1" 2>/dev/null |
+    awk -F'=' '
+      $1 == "codec_name" && C == "" { C = $2 }
+      $1 == "width" && W == "" { W = $2 }
+      $1 == "height" && H == "" { H = $2 }
+      $1 == "pix_fmt" && P == "" { P = $2 }
+      $1 == "color_transfer" && T == "" { T = $2 }
+      $1 == "color_primaries" && PR == "" { PR = $2 }
+      $1 == "field_order" && F == "" { F = $2 }
+      $1 == "side_data_type" && $2 ~ /DOVI|Dolby/ { DV = 1 }
+      END {
+        if (C == "av1" || C == "vp9") { print "Already efficient codec (" C ")"; exit }
+        if (W + 0 > 1920 || H + 0 > 1080) { print "Larger than 1080p (" W "x" H ")"; exit }
+        if (P != "yuv420p" && P != "yuvj420p") { print "Not 8-bit 4:2:0 (" P ")"; exit }
+        if (T == "smpte2084" || T == "arib-std-b67" || PR == "bt2020" || DV) { print "HDR / wide gamut / Dolby Vision"; exit }
+        if (F == "tt" || F == "bb" || F == "tb" || F == "bt") { print "Interlaced (" F ")"; exit }
+      }'
 }
 
 # Count the audio and subtitle streams ffmpeg can identify, printed as
@@ -483,6 +521,7 @@ encode_file() {
     -c copy \
     -c:V:0 hevc_videotoolbox \
     -q:V:0 "$QUALITY" \
+    -g:V:0 "$GOP_FRAMES" \
     "${EXTRA_ARGS[@]}" \
     -f "$MUXER" \
     "$OUTPUT" |
@@ -619,7 +658,15 @@ encode_with_fallback() {
 
   show_progress "$COMPLETED" "$TOTAL" "$RETRY_STATUS"
 
+  # Lines already in the log belong to the hardware attempt; only lines the
+  # software attempt adds are judged below.
+  local HW_LOG_LINES=0
+  [[ -f "$ERROR_LOG" ]] && HW_LOG_LINES=$(( $(wc -l < "$ERROR_LOG") ))
+
   # Fall back to software decoding, but continue using hardware HEVC encoding.
+  # Like the hardware run, an exit 0 is only trusted when the software decoder
+  # logged nothing either: errors here mean the source itself does not decode
+  # cleanly, and the original is kept rather than baking the damage in.
   if encode_file software \
     "$INPUT" "$OUTPUT" "$MUXER" \
     "$COMPLETED" "$TOTAL" "$RETRY_STATUS" \
@@ -628,10 +675,43 @@ encode_with_fallback() {
     2>>"$ERROR_LOG"
   then
     LAST_DECODE_MODE="software"
-    return 0
+    if ! tail -n +$(( HW_LOG_LINES + 1 )) "$ERROR_LOG" 2>/dev/null | \
+         grep -qv '^\[mjpeg @'; then
+      return 0
+    fi
+    printf '%s\n' "--- software decode also reported errors; keeping the original ---" >> "$ERROR_LOG"
   fi
 
   return 1
+}
+
+# Fully decode the primary video stream of FILE in software, exiting on the
+# first decode error (-xerror). Prints the number of decoded frames. Returns
+# non-zero when ffmpeg fails or logs anything at error level (written to LOG).
+decode_check() {
+  local FILE="$1"
+  local LOG="$2"
+  local PROGRESS=""
+  local RC=0
+
+  PROGRESS="$(ffmpeg \
+    -hide_banner \
+    -nostdin \
+    -nostats \
+    -loglevel error \
+    -xerror \
+    -i "$FILE" \
+    -map '0:V:0' \
+    -f null \
+    -progress pipe:1 \
+    - 2>"$LOG")"
+  RC=$?
+
+  printf '%s\n' "$PROGRESS" | awk -F'=' '$1 == "frame" { F = $2 } END { printf "%d\n", F + 0 }'
+
+  (( RC == 0 )) || return 1
+  [[ -s "$LOG" ]] && return 1
+  return 0
 }
 
 print_section() {
@@ -701,6 +781,29 @@ scan_probe_one() {
     emit scan_skip "reason=hevc" "rel_b64=$(smt_b64 "$RELATIVE_PATH")"
     finish_item "$INDEX" "$SCAN_TOTAL" \
       "SCAN SKIP: Already HEVC: $RELATIVE_PATH"
+    return 0
+  fi
+
+  local UNSAFE_REASON
+  UNSAFE_REASON="$(unsafe_source_reason "$FILE")"
+  if [[ -n "$UNSAFE_REASON" ]]; then
+    SKIPPED_OTHER=$(( SKIPPED_OTHER + 1 ))
+    emit scan_skip "reason=other" "rel_b64=$(smt_b64 "$RELATIVE_PATH")"
+    finish_item "$INDEX" "$SCAN_TOTAL" \
+      "SCAN SKIP: $UNSAFE_REASON: $RELATIVE_PATH"
+    return 0
+  fi
+
+  # A file written in the last hour may still be mid-import (download client or
+  # Sonarr/Radarr copying it in). Leave it for the next run.
+  local MTIME NOW
+  MTIME="$(stat -f '%m' "$FILE" 2>/dev/null || printf '0')"
+  NOW="$(date +%s)"
+  if (( NOW - MTIME < 3600 )); then
+    SKIPPED_OTHER=$(( SKIPPED_OTHER + 1 ))
+    emit scan_skip "reason=other" "rel_b64=$(smt_b64 "$RELATIVE_PATH")"
+    finish_item "$INDEX" "$SCAN_TOTAL" \
+      "SCAN SKIP: Modified in the last hour (may still be importing): $RELATIVE_PATH"
     return 0
   fi
 
@@ -858,6 +961,7 @@ transcode_one_file() {
   local OUTPUT_CODEC=""
   local OUTPUT_RESOLUTION=""
   local ORIGINAL_SIZE=0
+  local ORIGINAL_MTIME=0
   local OUTPUT_SIZE=0
   local ENC_START=0
   local -a EXTRA_ARGS
@@ -889,6 +993,7 @@ transcode_one_file() {
   rm -f "$TEMP" "$ERROR_LOG"
 
   ORIGINAL_SIZE="$(stat -f '%z' "$FILE" 2>/dev/null || printf '0')"
+  ORIGINAL_MTIME="$(stat -f '%m' "$FILE" 2>/dev/null || printf '0')"
   LAST_DECODE_MODE="-"
   ENC_START=$SECONDS
   CURRENT_TEMP="$TEMP"
@@ -945,9 +1050,13 @@ transcode_one_file() {
     REJECT="Resolution changed $RESOLUTION -> $OUTPUT_RESOLUTION"
   fi
 
-  # Allow 1% (at least 2s) of slack for container/rounding differences. Skipped
-  # when the source duration was unknown at scan time.
-  if [[ -z "$REJECT" && "$DURATION" == <-> ]] && (( DURATION > 0 )); then
+  # Allow 1% (at least 2s) of slack for container/rounding differences. Fails
+  # closed when the source duration was unknown at scan time: without it a
+  # truncated output cannot be told apart from a complete one.
+  if [[ -z "$REJECT" ]] && ! { [[ "$DURATION" == <-> ]] && (( DURATION > 0 )); }; then
+    REJECT="Source duration unknown, cannot verify the output"
+  fi
+  if [[ -z "$REJECT" ]]; then
     OUTPUT_DURATION="$(video_duration "$TEMP")"
     DURATION_TOLERANCE=$(( DURATION / 100 ))
     (( DURATION_TOLERANCE < 2 )) && DURATION_TOLERANCE=2
@@ -963,6 +1072,37 @@ transcode_one_file() {
     OUTPUT_STREAMS="$(stream_counts "$TEMP")"
     if [[ "$SOURCE_STREAMS" != "$OUTPUT_STREAMS" ]]; then
       REJECT="Stream mismatch (audio subtitle): source ${SOURCE_STREAMS:-?}, output ${OUTPUT_STREAMS:-?}"
+    fi
+  fi
+
+  # Decode the whole output video in software. This catches bitstream errors
+  # and, through the frame count, a VIDEO track that ended early: the duration
+  # check above reads the container duration, which the stream-copied audio
+  # keeps at full length even when the video stops short.
+  if [[ -z "$REJECT" ]]; then
+    local DECODED_FRAMES="" SOURCE_FPS="" MIN_FRAMES=0
+    if ! DECODED_FRAMES="$(decode_check "$TEMP" "$ERROR_LOG.verify")"; then
+      REJECT="Output does not decode cleanly: $(head -c 300 "$ERROR_LOG.verify" 2>/dev/null | tr '\n' ' ')"
+    else
+      SOURCE_FPS="$(video_frame_rate "$FILE")"
+      MIN_FRAMES="$(awk -v d="$DURATION" -v t="$DURATION_TOLERANCE" -v r="$SOURCE_FPS" \
+        'BEGIN { printf "%d", (d - t) * r }')"
+      if (( MIN_FRAMES <= 0 )); then
+        REJECT="Could not determine the source frame rate (${SOURCE_FPS:-?})"
+      elif (( DECODED_FRAMES < MIN_FRAMES )); then
+        REJECT="Output video has too few frames: $DECODED_FRAMES, expected at least $MIN_FRAMES"
+      fi
+    fi
+    rm -f "$ERROR_LOG.verify"
+  fi
+
+  # The source must still be the exact file we encoded. If it was replaced or
+  # is still being written (e.g. a re-download landing in the library), moving
+  # our encode over it would destroy the new file.
+  if [[ -z "$REJECT" ]]; then
+    if [[ "$(stat -f '%z' "$FILE" 2>/dev/null)" != "$ORIGINAL_SIZE" || \
+          "$(stat -f '%m' "$FILE" 2>/dev/null)" != "$ORIGINAL_MTIME" ]]; then
+      REJECT="Source changed during the encode"
     fi
   fi
 

@@ -17,7 +17,7 @@ set -u
 #   QUALITIES="55 65 70 80" ./tryout.sh /path/to/file.mkv
 #
 # Env:
-#   QUALITY     single VideoToolbox quality (default 70, same as transcode.sh)
+#   QUALITY     single VideoToolbox quality (default 80, same as transcode.sh)
 #   QUALITIES   space-separated list to sweep; overrides QUALITY when set
 #   KEEP        1 (default) keeps the encoded sidecar files so you can compare
 #               them visually; set KEEP=0 to delete each one after measuring.
