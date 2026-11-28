@@ -194,6 +194,29 @@ video_duration() {
     awk 'NR == 1 && $1 ~ /^[0-9]+([.][0-9]+)?$/ { printf "%.0f\n", $1 }'
 }
 
+# Actual length in whole seconds of the primary video stream, measured from its
+# packet timestamps: the first packet, and the last packet found by reading from
+# FROM seconds to the end of the file. Unlike the container duration this does
+# not trust the header, which can be wrong: a 5079 s source whose header said
+# 591 s was "verified" against 591 s and replaced by a 591 s encode. If the
+# header understates the length, reading from FROM simply continues to EOF.
+video_span() {
+  local FILE="$1"
+  local FROM="${2:-0}"
+  local FIRST=""
+  local LAST=""
+
+  FIRST="$(ffprobe -v error -select_streams V:0 -read_intervals '%+#1' \
+    -show_entries packet=pts_time -of csv=p=0 "$FILE" 2>/dev/null |
+    awk '$1 ~ /^-?[0-9]+([.][0-9]+)?$/ { print $1; exit }')"
+  LAST="$(ffprobe -v error -select_streams V:0 -read_intervals "${FROM}%" \
+    -show_entries packet=pts_time -of csv=p=0 "$FILE" 2>/dev/null |
+    awk '$1 ~ /^-?[0-9]+([.][0-9]+)?$/ && ($1 + 0 > M || !N) { M = $1 + 0; N = 1 } END { print M + 0 }')"
+
+  awk -v f="${FIRST:-0}" -v l="${LAST:-0}" \
+    'BEGIN { s = l - f; printf "%d\n", (s > 0 ? s : 0) }'
+}
+
 # Average frame rate of the primary video stream as a decimal (e.g. 23.976).
 # Used to derive encode progress from the frame counter when ffmpeg reports
 # out_time as "N/A" — common with the VideoToolbox hardware-decode pipeline,
@@ -1055,6 +1078,16 @@ transcode_one_file() {
   # truncated output cannot be told apart from a complete one.
   if [[ -z "$REJECT" ]] && ! { [[ "$DURATION" == <-> ]] && (( DURATION > 0 )); }; then
     REJECT="Source duration unknown, cannot verify the output"
+  fi
+  # Verify against the LONGER of the header duration and the source video's
+  # measured packet span (see video_span), so a header that understates the
+  # length cannot make a truncated encode look complete.
+  if [[ -z "$REJECT" ]]; then
+    local SOURCE_SPAN=0
+    SOURCE_SPAN="$(video_span "$FILE" $(( DURATION > 60 ? DURATION - 60 : 0 )))"
+    if [[ "$SOURCE_SPAN" == <-> ]] && (( SOURCE_SPAN > DURATION )); then
+      DURATION=$SOURCE_SPAN
+    fi
   fi
   if [[ -z "$REJECT" ]]; then
     OUTPUT_DURATION="$(video_duration "$TEMP")"
