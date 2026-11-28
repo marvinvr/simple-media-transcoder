@@ -217,6 +217,19 @@ video_span() {
     'BEGIN { s = l - f; printf "%d\n", (s > 0 ? s : 0) }'
 }
 
+# Number of packets (= frames for progressive sources) in the primary video
+# stream, counted by demuxing the whole file. Prints 0 if it cannot be read.
+video_packet_count() {
+  ffprobe \
+    -v error \
+    -select_streams V:0 \
+    -count_packets \
+    -show_entries stream=nb_read_packets \
+    -of csv=p=0 \
+    "$1" 2>/dev/null |
+    awk -F',' 'NR == 1 && $1 ~ /^[0-9]+$/ { print $1; exit } END { if (NR == 0) print 0 }'
+}
+
 # Average frame rate of the primary video stream as a decimal (e.g. 23.976).
 # Used to derive encode progress from the frame counter when ffmpeg reports
 # out_time as "N/A" — common with the VideoToolbox hardware-decode pipeline,
@@ -1124,6 +1137,20 @@ transcode_one_file() {
         REJECT="Could not determine the source frame rate (${SOURCE_FPS:-?})"
       elif (( DECODED_FRAMES < MIN_FRAMES )); then
         REJECT="Output video has too few frames: $DECODED_FRAMES, expected at least $MIN_FRAMES"
+      else
+        # Frames can also go missing without the length changing (variable
+        # frame rate sources lost 7-13% of their frames at full duration), so
+        # compare with the source's own frame count too. Allow 0.5% (at least
+        # 5 frames) for leading frames a decoder legitimately discards.
+        local SOURCE_FRAMES=0 FRAME_SLACK=0
+        SOURCE_FRAMES="$(video_packet_count "$FILE")"
+        FRAME_SLACK=$(( SOURCE_FRAMES / 200 ))
+        (( FRAME_SLACK < 5 )) && FRAME_SLACK=5
+        if (( SOURCE_FRAMES <= 0 )); then
+          REJECT="Could not count the source's video frames"
+        elif (( DECODED_FRAMES + FRAME_SLACK < SOURCE_FRAMES )); then
+          REJECT="Output video lost frames: $DECODED_FRAMES of $SOURCE_FRAMES"
+        fi
       fi
     fi
     rm -f "$ERROR_LOG.verify"
