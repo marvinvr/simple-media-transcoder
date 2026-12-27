@@ -106,7 +106,7 @@ cat > "$PLIST_PATH" <<PLIST
     <string>${LOG_FILE}</string>
 
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
 </dict>
 </plist>
 PLIST

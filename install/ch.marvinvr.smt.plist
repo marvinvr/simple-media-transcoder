@@ -44,6 +44,6 @@
     <string>/Users/mac/Library/Application Support/simple-media-transcoder/run.log</string>
 
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
 </dict>
 </plist>
