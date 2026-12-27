@@ -1017,6 +1017,7 @@
       <span class="chip warn">kept <b id="cKept">0</b></span>
       <span class="chip hidden" id="chipSkipped" title="Already evaluated and kept at this quality on a previous run — skipped without re-encoding">skipped <b id="cSkipped">0</b></span>
       <span class="chip bad">failed <b id="cFailed">0</b></span>
+      <span class="chip hidden" id="chipStage2" title="Files too large after VideoToolbox, encoded again with x265. What is left continues in the next run.">x265 <b id="cStage2">0</b></span>
     </div>
 
     <!-- Projected ETA + savings for the active run. While transcoding, this
@@ -1400,6 +1401,12 @@
   var fileBlocks = $("fileBlocks");
   var fileCards = {}; // slot -> { card, name, bdi, right, bar, sub }
 
+  // How a file was encoded: "q80" for VideoToolbox, "x265" for stage 2.
+  function encoderLabel(f) {
+    if (f.encoder === "x265") return "x265";
+    return f.quality != null ? "q" + f.quality : "—";
+  }
+
   // Build the DOM for one live-transcode card. Reused across polls (keyed by
   // worker slot) so the progress bars animate smoothly instead of resetting.
   function createFileCard() {
@@ -1450,7 +1457,7 @@
     var sub = codec + " → hevc";
     if (cur.res) sub += " · " + cur.res;
     if (cur.decode && cur.decode !== "-") sub += " · " + cur.decode;
-    if (cur.quality != null) sub += " · q" + cur.quality;
+    sub += " · " + encoderLabel(cur);
     node.sub.textContent = sub;
   }
 
@@ -1555,6 +1562,10 @@
     $("cSkipped").textContent = skipped;
     $("chipSkipped").classList.toggle("hidden", skipped <= 0);
 
+    var s2 = run.stage2 || {};
+    $("cStage2").textContent = (s2.completed || 0) + " / " + (s2.total || 0);
+    $("chipStage2").classList.toggle("hidden", !s2.total);
+
     // Whole-run estimates (ETA + projected savings).
     renderPredictions(run);
   }
@@ -1595,6 +1606,7 @@
         enc: Number(f.encodeSeconds),
         saved: Number(f.savedBytes) || 0,
         status: f.status,
+        stage: f.stage || 1,
       });
     }
   }
@@ -1638,9 +1650,11 @@
     var queueTotal = run.queueTotal || 0;
     var filesLeft = Math.max(0, queueTotal - completed);
     var concurrency = Math.max(1, run.concurrency || 1);
-    var encoded = (run.counters && run.counters.encoded) || 0;
 
-    var rows = predById ? Array.from(predById.values()) : [];
+    // queueTotal and completed cover stage 1 only, so the x265 files (much
+    // slower, open-ended backlog) stay out of the averages.
+    var all = predById ? Array.from(predById.values()) : [];
+    var rows = all.filter(function (r) { return r.stage !== 2; });
     out.processed = rows.length;
 
     // ETA — mean encode wall-time per file over a recent window (newest first),
@@ -1664,16 +1678,21 @@
     // over every queued file, so the kept/failed share drags the per-file
     // average down by exactly the right amount.
     var savedSoFar = 0;
+    var replaced = 0;
     for (var j = 0; j < rows.length; j++) {
-      if (rows[j].status === "replaced") savedSoFar += rows[j].saved;
+      if (rows[j].status === "replaced") { savedSoFar += rows[j].saved; replaced++; }
+    }
+    var savedStage2 = 0;
+    for (var k = 0; k < all.length; k++) {
+      if (all[k].stage === 2 && all[k].status === "replaced") savedStage2 += all[k].saved;
     }
     if (rows.length >= 3) {
-      out.savedSoFar = savedSoFar;
-      out.projectedSaved = (savedSoFar / rows.length) * queueTotal;
+      out.savedSoFar = savedSoFar + savedStage2;
+      out.projectedSaved = (savedSoFar / rows.length) * queueTotal + savedStage2;
     }
 
-    // Replace rate over the whole run (exact, from the live counters).
-    if (completed > 0) out.replacedRate = encoded / completed;
+    // Replace rate over the whole run (stage 1).
+    if (rows.length > 0) out.replacedRate = replaced / rows.length;
 
     return out;
   }
@@ -1746,6 +1765,7 @@
     span.className = "badge";
     if (status === "replaced") { span.classList.add("replaced"); span.textContent = "replaced"; }
     else if (status === "not_smaller") { span.classList.add("kept"); span.textContent = "kept"; }
+    else if (status === "stage2_pending") { span.classList.add("kept"); span.textContent = "to x265"; }
     else if (status === "failed") { span.classList.add("failed"); span.textContent = "failed"; }
     else { span.classList.add("other"); span.textContent = "skipped"; }
     return span;
@@ -1822,7 +1842,8 @@
       var tdQuality = document.createElement("td");
       tdQuality.className = "saved";
       tdQuality.setAttribute("data-label", "Quality");
-      tdQuality.textContent = (f.quality != null) ? ("q" + f.quality) : "—";
+      tdQuality.textContent = encoderLabel(f);
+      if (f.stage === 2) tdQuality.title = "Stage 2";
       tr.appendChild(tdQuality);
 
       // Status

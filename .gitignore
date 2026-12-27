@@ -30,6 +30,8 @@
 *.webm
 *.ts
 *.m2ts
+# *.ts above means MPEG transport streams, not TypeScript.
+!server/*.ts
 
 # Common scratch directories
 tmp/

@@ -80,13 +80,18 @@ SMT_MODE="${SMT_MODE:-}"
 # on a previous run. A file lands here for one of two reasons (SMT_SKIP_REASONS):
 #   kept   — HEVC output was not smaller, so we deliberately kept the original.
 #   failed — it kept failing to encode, so we stop retrying it every run.
-# Either way we skip it during scanning so we never waste time re-probing or
+#   settled — stage 2 (x265) already had its attempt.
+# A fourth reason is the opposite of a skip: "stage2" lists a file (possibly an
+# earlier HEVC output of this tool) that stage 1 handled and that still needs its
+# one x265 attempt; it is queued with stage=2 after passing the usual guards.
+# Otherwise we skip it during scanning so we never waste time re-probing or
 # re-encoding a file we already decided not to touch. Keying on the relative path
 # (not the absolute host path) keeps the skip set valid even if the library is
 # mounted at a different location; matching on size means a file swapped in under
 # the same name is re-evaluated.
 typeset -gA SMT_SKIP_SIZES
 typeset -gA SMT_SKIP_REASONS
+typeset -gA SMT_SKIP_S1
 SMT_SKIP_LOADED=0
 
 # Which decode path produced the last successful encode (hardware|software|-).
@@ -96,6 +101,11 @@ LAST_DECODE_MODE="-"
 # from the daemon uses these to clean up a half-written sidecar before exiting.
 CURRENT_TEMP=""
 CURRENT_ERROR_LOG=""
+
+# Video encoder encode_file uses: videotoolbox (stage 1) or x265 (stage 2), and
+# the audio arguments plan_audio chose for stage 2.
+ENCODER="videotoolbox"
+typeset -ga AUDIO_ARGS EXPECTED_AUDIO CONVERTED_AUDIO
 
 # Encode an arbitrary string for safe single-line transport (paths may contain
 # spaces, tabs, quotes, or non-UTF8 bytes). The daemon base64-decodes it.
@@ -116,21 +126,22 @@ emit() {
 }
 
 # Load the worklog skip set from SMT_SKIP_FILE. Each line is
-# "<size><TAB><base64 relative path>[<TAB><reason>]"; base64 keeps arbitrary
-# bytes in paths intact and the optional reason ("kept" or "failed") is only used
-# to pick a clearer log message. Safe to call repeatedly — reads the file once.
+# "<size><TAB><base64 relative path>[<TAB><reason>[<TAB><stage 1 size>]]"; base64
+# keeps arbitrary bytes in paths intact. The stage 1 size only matters for reason
+# "stage2" (see SMT_S1_SIZE). Safe to call repeatedly — reads the file once.
 load_skip_set() {
   (( SMT_SKIP_LOADED )) && return 0
   SMT_SKIP_LOADED=1
   local SKIP_FILE="${SMT_SKIP_FILE:-}"
   [[ -n "$SKIP_FILE" && -r "$SKIP_FILE" ]] || return 0
-  local SIZE B64 REASON DECODED_REL
-  while IFS=$'\t' read -r SIZE B64 REASON; do
+  local SIZE B64 REASON S1 DECODED_REL
+  while IFS=$'\t' read -r SIZE B64 REASON S1; do
     [[ -z "$B64" ]] && continue
     DECODED_REL="$(printf '%s' "$B64" | base64 -d 2>/dev/null)" || continue
     [[ -z "$DECODED_REL" ]] && continue
     SMT_SKIP_SIZES[$DECODED_REL]="$SIZE"
     SMT_SKIP_REASONS[$DECODED_REL]="${REASON:-kept}"
+    SMT_SKIP_S1[$DECODED_REL]="${S1:-0}"
   done < "$SKIP_FILE"
 }
 
@@ -528,6 +539,26 @@ encode_file() {
     [[ -n "$DROP_IDX" ]] && DROP_ARGS+=(-map "-0:$DROP_IDX")
   done
 
+  # Stage 2 trades speed for size: x265 handles film grain at a fraction of the
+  # bitrate VideoToolbox needs (10-bit also avoids banding). log-level=error
+  # keeps its banner out of the error log, where any line counts as a failure.
+  # The copied BPS/size tags would describe the old video track.
+  local -a VIDEO_ARGS
+  if [[ "$ENCODER" == "x265" ]]; then
+    VIDEO_ARGS=(
+      -c:V:0 libx265
+      -preset:V:0 medium
+      -crf:V:0 24
+      -pix_fmt:V:0 yuv420p10le
+      -x265-params:V:0 log-level=error
+      -metadata:s:v:0 BPS= -metadata:s:v:0 NUMBER_OF_BYTES=
+      -metadata:s:v:0 BPS-eng= -metadata:s:v:0 NUMBER_OF_BYTES-eng=
+      "${AUDIO_ARGS[@]}"
+    )
+  else
+    VIDEO_ARGS=(-c:V:0 hevc_videotoolbox -q:V:0 "$QUALITY" -g:V:0 "$GOP_FRAMES")
+  fi
+
   # Map every stream EXCEPT attached pictures (cover art / poster thumbnails).
   # Lowercase v selects those too; uppercase V excludes them. Some libraries ship
   # remuxes whose embedded MJPEG cover art has an unreadable/oversized JPEG header,
@@ -555,9 +586,7 @@ encode_file() {
     -map_metadata 0 \
     -map_chapters 0 \
     -c copy \
-    -c:V:0 hevc_videotoolbox \
-    -q:V:0 "$QUALITY" \
-    -g:V:0 "$GOP_FRAMES" \
+    "${VIDEO_ARGS[@]}" \
     "${EXTRA_ARGS[@]}" \
     -f "$MUXER" \
     "$OUTPUT" |
@@ -676,7 +705,8 @@ encode_with_fallback() {
   # lines are ignored: they come from probing broken embedded cover art, which
   # encode_file drops anyway, and would otherwise force every such file through
   # a pointless second encode.
-  if encode_file hardware \
+  # x265 needs the frames in main memory anyway, so it only decodes in software.
+  if [[ "$ENCODER" != "x265" ]] && encode_file hardware \
     "$INPUT" "$OUTPUT" "$MUXER" \
     "$COMPLETED" "$TOTAL" "$STATUS" \
     "$DURATION_SECONDS" \
@@ -775,6 +805,7 @@ scan_probe_one() {
   local INDEX="$2"
   local LIBRARY="$3"
   local RELATIVE_PATH CODEC RESOLUTION DURATION EXT CURRENT_SIZE
+  local STAGE=1 S1_SIZE=0
 
   RELATIVE_PATH="$(relative_path "$FILE")"
 
@@ -784,12 +815,19 @@ scan_probe_one() {
   # relative path survives library mount-point changes.
   if [[ -n "${SMT_SKIP_SIZES[$RELATIVE_PATH]:-}" ]]; then
     CURRENT_SIZE="$(stat -f '%z' "$FILE" 2>/dev/null || printf '0')"
-    if [[ "${SMT_SKIP_SIZES[$RELATIVE_PATH]}" == "$CURRENT_SIZE" ]]; then
+    if [[ "${SMT_SKIP_SIZES[$RELATIVE_PATH]}" != "$CURRENT_SIZE" ]]; then
+      : # Different bytes under the same name: evaluate it from scratch.
+    elif [[ "${SMT_SKIP_REASONS[$RELATIVE_PATH]}" == "stage2" ]]; then
+      STAGE=2
+      S1_SIZE="${SMT_SKIP_S1[$RELATIVE_PATH]:-0}"
+    else
       SKIPPED_WORKLOG=$(( SKIPPED_WORKLOG + 1 ))
       emit scan_skip "reason=worklog" "rel_b64=$(smt_b64 "$RELATIVE_PATH")"
       local SKIP_MSG
       if [[ "${SMT_SKIP_REASONS[$RELATIVE_PATH]:-kept}" == "failed" ]]; then
         SKIP_MSG="SCAN SKIP: Kept failing on previous runs (q$QUALITY): $RELATIVE_PATH"
+      elif [[ "${SMT_SKIP_REASONS[$RELATIVE_PATH]:-kept}" == "settled" ]]; then
+        SKIP_MSG="SCAN SKIP: Settled by stage 2: $RELATIVE_PATH"
       else
         SKIP_MSG="SCAN SKIP: Kept on a previous run (q$QUALITY): $RELATIVE_PATH"
       fi
@@ -811,8 +849,9 @@ scan_probe_one() {
     return 0
   fi
 
-  # ffprobe reports both H.265 and HEVC as "hevc".
-  if [[ "$CODEC" == "hevc" ]]; then
+  # ffprobe reports both H.265 and HEVC as "hevc". Only an own stage 1 output
+  # that still needs its x265 attempt may pass.
+  if [[ "$CODEC" == "hevc" && "$STAGE" != "2" ]]; then
     SKIPPED_HEVC=$(( SKIPPED_HEVC + 1 ))
     emit scan_skip "reason=hevc" "rel_b64=$(smt_b64 "$RELATIVE_PATH")"
     finish_item "$INDEX" "$SCAN_TOTAL" \
@@ -853,6 +892,7 @@ scan_probe_one() {
       TRANSCODE_RESOLUTIONS+=("$RESOLUTION")
       TRANSCODE_DURATIONS+=("$DURATION")
       emit queue_item "codec=$CODEC" "res=$RESOLUTION" "dur=$DURATION" \
+        "stage=$STAGE" "s1=$S1_SIZE" \
         "rel_b64=$(smt_b64 "$RELATIVE_PATH")" "path_b64=$(smt_b64 "$FILE")"
       finish_item "$INDEX" "$SCAN_TOTAL" \
         "QUEUE: $RELATIVE_PATH ($CODEC -> hevc, $RESOLUTION)"
@@ -975,107 +1015,111 @@ scan_library() {
   fi
 }
 
-# Transcode a single, already-scanned file in place. All metadata is passed in
-# (no probing here) and the function emits file_start/file_prog/file_done and
-# updates the counters. It always returns 0: a per-file failure must never abort
-# the caller (the legacy loop or a single daemon worker). Used by both
-# transcode_all (legacy serial run) and file mode (one daemon worker).
-transcode_one_file() {
-  local FILE="$1"
-  local LIBRARY="$2"
-  local CODEC="$3"
-  local RESOLUTION="$4"
-  local DURATION="$5"
-  local CURRENT="$6"
-  local TRANSCODE_TOTAL="$7"
+# ---------------------------------------------------------------------------
+# Stage 2 (x265). Only the daemon turns it on; without these variables the
+# script behaves as a plain one-stage VideoToolbox transcoder.
+#   SMT_STAGE                   1 = VideoToolbox (default), 2 = x265 attempt
+#   SMT_STAGE2                  1 = stage 1 may hand a file over to stage 2
+#   SMT_STAGE2_MIN_SAVED_PCT    stage 1 must save at least this much ...
+#   SMT_STAGE2_MAX_KBPS         ... and end up at or below this total bitrate
+#   SMT_STAGE2_MIN_SOURCE_KBPS  sources at or below this never go to stage 2
+#   SMT_STAGE2_GAIN_PCT         x265 must save at least this much of the source
+#   SMT_S1_SIZE                 stage 2: size of the discarded stage 1 output
+#   SMT_AUDIO_DTSHD             stage 2: "eac3" converts DTS-HD MA (TV only)
+#   SMT_ORIGINALS_DIR           move replaced originals here instead of
+#                               overwriting them (must be on the same volume)
+# ---------------------------------------------------------------------------
 
-  local RELATIVE_PATH=""
-  local EXT=""
-  local MUXER=""
-  local TEMP=""
-  local ERROR_LOG=""
+# True when the stage 1 output SIZE saves too little or is still too large, and
+# the source is big enough for a slow x265 encode to be worth it.
+wants_stage2() {
+  local SOURCE_SIZE="$1" SIZE="$2" SECONDS_LONG="$3"
+
+  [[ "${SMT_STAGE2:-0}" == "1" ]] || return 1
+  [[ "$SECONDS_LONG" == <-> ]] && (( SECONDS_LONG > 0 && SOURCE_SIZE > 0 )) || return 1
+  (( SOURCE_SIZE * 8 / SECONDS_LONG / 1000 > ${SMT_STAGE2_MIN_SOURCE_KBPS:-6000} )) || return 1
+  (( SIZE * 100 > SOURCE_SIZE * (100 - ${SMT_STAGE2_MIN_SAVED_PCT:-30}) )) && return 0
+  (( SIZE * 8 / SECONDS_LONG / 1000 > ${SMT_STAGE2_MAX_KBPS:-8000} ))
+}
+
+# Codec names of all audio streams ffmpeg can identify, space separated.
+audio_codecs() {
+  ffprobe -v error -select_streams a -show_entries stream=codec_name \
+    -of csv=p=0 "$1" 2>/dev/null |
+    awk -F',' '$1 != "unknown" && $1 != "" { printf "%s%s", (N++ ? " " : ""), $1 }'
+}
+
+# Timestamp in whole seconds of the last packet of audio stream N, read from
+# FROM seconds to the end of the file.
+audio_end() {
+  ffprobe -v error -select_streams "a:$2" -read_intervals "${3}%" \
+    -show_entries packet=pts_time -of csv=p=0 "$1" 2>/dev/null |
+    awk '$1 + 0 > M { M = $1 + 0 } END { printf "%d\n", M }'
+}
+
+# Decide what stage 2 does with each audio stream. Everything is copied, except
+# that with SMT_AUDIO_DTSHD=eac3 lossless DTS-HD MA becomes E-AC-3 640k. The
+# profile must match exactly: object audio (Atmos in TrueHD/E-AC-3, DTS:X, which
+# ffprobe reports as "DTS-HD MA + DTS:X") and every other codec stay untouched.
+# Sets AUDIO_ARGS (ffmpeg arguments), EXPECTED_AUDIO (codecs the output must
+# have) and CONVERTED_AUDIO ("<source index>:<output index>" pairs).
+plan_audio() {
+  local LINE NAME PROFILE CHANNELS TITLE
+  local IN=-1 OUT=-1
+
+  AUDIO_ARGS=()
+  EXPECTED_AUDIO=()
+  CONVERTED_AUDIO=()
+
+  while IFS= read -r LINE; do
+    [[ "$LINE" == *codec_name=* ]] || continue
+    IN=$(( IN + 1 ))
+    NAME="${${LINE#*codec_name=}%%|*}"
+    # Unidentified streams are dropped from the output (see encode_file).
+    [[ "$NAME" == "unknown" ]] && continue
+    OUT=$(( OUT + 1 ))
+    PROFILE="${${LINE#*profile=}%%|*}"
+    CHANNELS="${${LINE#*channels=}%%|*}"
+
+    if [[ "${SMT_AUDIO_DTSHD:-}" == "eac3" && "$NAME" == "dts" && "$PROFILE" == "DTS-HD MA" ]]; then
+      EXPECTED_AUDIO+=(eac3)
+      CONVERTED_AUDIO+=("$IN:$OUT")
+      AUDIO_ARGS+=("-c:a:$OUT" eac3 "-b:a:$OUT" 640k)
+      # The encoder tops out at 5.1.
+      [[ "$CHANNELS" == <-> ]] && (( CHANNELS > 6 )) && AUDIO_ARGS+=("-ac:a:$OUT" 6)
+      # The copied statistics tags describe the old track.
+      AUDIO_ARGS+=("-metadata:s:a:$OUT" BPS= "-metadata:s:a:$OUT" NUMBER_OF_BYTES=
+                   "-metadata:s:a:$OUT" BPS-eng= "-metadata:s:a:$OUT" NUMBER_OF_BYTES-eng=)
+      if [[ "$LINE" == *"tag:title="* ]]; then
+        TITLE="${LINE#*tag:title=}"
+        TITLE="${TITLE//DTS-HD Master Audio/E-AC-3}"
+        TITLE="${TITLE//DTS-HD MA/E-AC-3}"
+        [[ "$CHANNELS" == "8" ]] && TITLE="${TITLE//7.1/5.1}"
+        AUDIO_ARGS+=("-metadata:s:a:$OUT" "title=$TITLE")
+      fi
+    else
+      EXPECTED_AUDIO+=("$NAME")
+    fi
+  done < <(ffprobe -v error -select_streams a \
+    -show_entries stream=codec_name,profile,channels:stream_tags=title \
+    -of compact=p=0 "$1" 2>/dev/null)
+}
+
+# Check the finished encode in TEMP before it may replace FILE. Sets REJECT to
+# the reason it must not, or leaves it empty. Works on the variables of
+# transcode_one_file, its only caller.
+verify_output() {
+  # ffmpeg can exit 0 yet leave a truncated file (e.g. when reading the source
+  # over a network share ends early), and a truncated file always passes the "is
+  # smaller" check, so the duration and the audio/subtitle stream layout must
+  # match the source.
   local OUTPUT_CODEC=""
   local OUTPUT_RESOLUTION=""
-  local ORIGINAL_SIZE=0
-  local ORIGINAL_MTIME=0
-  local OUTPUT_SIZE=0
-  local ENC_START=0
-  local -a EXTRA_ARGS
-
-  RELATIVE_PATH="$(relative_path "$FILE")"
-
-  EXT="$(printf '%s' "${FILE##*.}" | tr '[:upper:]' '[:lower:]')"
-
-  if ! select_muxer "$EXT"; then
-    SKIPPED_OTHER=$(( SKIPPED_OTHER + 1 ))
-    finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
-      "SKIP: Unsupported container: $RELATIVE_PATH"
-    emit file_done "status=skipped_other" "size_before=0" "size_after=0" \
-      "decode=-" "enc=0" "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
-      "path_b64=$(smt_b64 "$FILE")"
-    return 0
-  fi
-
-  # Write the temp output and error log in the SOURCE'S DIRECTORY (same
-  # filesystem, so the final rename stays atomic) but under a short, unique name.
-  # Appending a suffix to the source filename overflows the 255-byte filename
-  # limit for already-long names (e.g. multi-episode packs), which fails the
-  # ffmpeg stderr redirect with "file name too long" and aborts the encode. The
-  # PID keeps concurrent workers in the same folder from colliding.
-  local SRC_DIR="${FILE:h}"
-  TEMP="$SRC_DIR/.smt-$$.partial"
-  ERROR_LOG="$SRC_DIR/.smt-$$.error.log"
-
-  rm -f "$TEMP" "$ERROR_LOG"
-
-  ORIGINAL_SIZE="$(stat -f '%z' "$FILE" 2>/dev/null || printf '0')"
-  ORIGINAL_MTIME="$(stat -f '%m' "$FILE" 2>/dev/null || printf '0')"
-  LAST_DECODE_MODE="-"
-  ENC_START=$SECONDS
-  CURRENT_TEMP="$TEMP"
-  CURRENT_ERROR_LOG="$ERROR_LOG"
-
-  emit file_start "index=$CURRENT" "total=$TRANSCODE_TOTAL" \
-    "size_before=$ORIGINAL_SIZE" "codec=$CODEC" "res=$RESOLUTION" \
-    "dur=$DURATION" "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
-    "path_b64=$(smt_b64 "$FILE")"
-
-  show_progress $(( CURRENT - 1 )) "$TRANSCODE_TOTAL" \
-    "Encoding: $RELATIVE_PATH ($CODEC -> hevc, $RESOLUTION)"
-
-  if ! encode_with_fallback \
-    "$FILE" "$TEMP" "$MUXER" \
-    $(( CURRENT - 1 )) "$TRANSCODE_TOTAL" \
-    "Encoding: $RELATIVE_PATH ($CODEC -> hevc, $RESOLUTION)" \
-    "$DURATION" "$ERROR_LOG" \
-    "Retrying with software decode: $RELATIVE_PATH" \
-    "${EXTRA_ARGS[@]}"
-  then
-    FAILED=$(( FAILED + 1 ))
-    finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
-      "FAILED: Encode error: $RELATIVE_PATH"
-    print_detail "        Error log: $ERROR_LOG"
-    emit file_done "status=failed" "size_before=$ORIGINAL_SIZE" \
-      "size_after=0" "decode=$LAST_DECODE_MODE" \
-      "enc=$(( SECONDS - ENC_START ))" \
-      "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
-      "path_b64=$(smt_b64 "$FILE")" \
-      "err_b64=$(smt_b64 "$(tail -c 800 "$ERROR_LOG" 2>/dev/null)")"
-    CURRENT_TEMP=""
-    CURRENT_ERROR_LOG=""
-    rm -f "$TEMP"
-    return 0
-  fi
-
-  # Validate the encode before it may replace the original. ffmpeg can exit 0
-  # yet leave a truncated file (e.g. when reading the source over a network share
-  # ends early), and a truncated file always passes the "is smaller" check below,
-  # so the duration and the audio/subtitle stream layout must match the source.
-  local REJECT=""
   local OUTPUT_DURATION=""
   local DURATION_TOLERANCE=0
   local SOURCE_STREAMS=""
   local OUTPUT_STREAMS=""
+  REJECT=""
 
   OUTPUT_CODEC="$(video_codec "$TEMP")"
   OUTPUT_RESOLUTION="$(video_resolution "$TEMP")"
@@ -1119,6 +1163,25 @@ transcode_one_file() {
     if [[ "$SOURCE_STREAMS" != "$OUTPUT_STREAMS" ]]; then
       REJECT="Stream mismatch (audio subtitle): source ${SOURCE_STREAMS:-?}, output ${OUTPUT_STREAMS:-?}"
     fi
+  fi
+
+  # Stage 2 may convert audio, so also check that every track is the codec it
+  # should be, and that converted tracks reach the end of the source track.
+  if [[ -z "$REJECT" && "$ENCODER" == "x265" ]]; then
+    local OUTPUT_AUDIO PAIR SOURCE_END OUTPUT_END TAIL_FROM
+    OUTPUT_AUDIO="$(audio_codecs "$TEMP")"
+    if [[ "$OUTPUT_AUDIO" != "${EXPECTED_AUDIO[*]}" ]]; then
+      REJECT="Audio tracks are [$OUTPUT_AUDIO], expected [${EXPECTED_AUDIO[*]}]"
+    fi
+    TAIL_FROM=$(( DURATION > 60 ? DURATION - 60 : 0 ))
+    for PAIR in "${CONVERTED_AUDIO[@]}"; do
+      [[ -n "$REJECT" ]] && break
+      SOURCE_END="$(audio_end "$FILE" "${PAIR%:*}" "$TAIL_FROM")"
+      OUTPUT_END="$(audio_end "$TEMP" "${PAIR#*:}" "$TAIL_FROM")"
+      if (( OUTPUT_END + 2 < SOURCE_END )); then
+        REJECT="Converted audio track ends at ${OUTPUT_END}s, source at ${SOURCE_END}s"
+      fi
+    done
   fi
 
   # Decode the whole output video in software. This catches bitstream errors
@@ -1166,71 +1229,256 @@ transcode_one_file() {
     fi
   fi
 
-  if [[ -n "$REJECT" ]]; then
-    FAILED=$(( FAILED + 1 ))
+  [[ -z "$REJECT" ]]
+}
+
+# Put the verified TEMP in the place of FILE. Without SMT_ORIGINALS_DIR this is
+# one atomic rename over the original. With it, the original is first renamed
+# into that folder, so a player that still has it open keeps reading it. A
+# journal entry covers the moment in which the library has neither file: if the
+# volume drops or the process is killed there, the daemon moves the original
+# back (see recoverSwaps in server.ts) and never deletes a journaled file.
+# Sets SWAP_ERROR on failure.
+swap_in() {
+  local ROOT="${SMT_ORIGINALS_DIR:-}"
+  local STAMP="$(date +%s)-$$"
+  local HELD="" JOURNAL="" OK=0
+  SWAP_ERROR="Could not replace original file"
+
+  if [[ -z "$ROOT" ]]; then
+    mv -f "$TEMP" "$FILE"
+    return
+  fi
+
+  if ! mkdir -p "$ROOT/.smt-swap" 2>/dev/null; then
+    SWAP_ERROR="Could not create the originals folder: $ROOT"
+    return 1
+  fi
+  if [[ "$(stat -f '%d' "$ROOT")" != "$(stat -f '%d' "$FILE")" ]]; then
+    SWAP_ERROR="Originals folder is not on the same volume: $ROOT"
+    return 1
+  fi
+
+  # Never overwrite an original that is already waiting there.
+  HELD="$ROOT/$RELATIVE_PATH"
+  [[ -e "$HELD" ]] && HELD="$ROOT/${RELATIVE_PATH:h}/$STAMP/${FILE:t}"
+  JOURNAL="$ROOT/.smt-swap/$STAMP"
+  mkdir -p "${HELD:h}" 2>/dev/null &&
+    printf '%s\t%s\n' "$(smt_b64 "$FILE")" "$(smt_b64 "$HELD")" 2>/dev/null > "$JOURNAL" || {
+    SWAP_ERROR="Could not write to the originals folder: $ROOT"
+    return 1
+  }
+
+  # A stop must not land between the two renames.
+  (( SMT_MACHINE )) && trap '' TERM INT
+  if mv -n "$FILE" "$HELD" && [[ -e "$HELD" && ! -e "$FILE" ]]; then
+    if mv -n "$TEMP" "$FILE" && [[ -e "$FILE" && ! -e "$TEMP" ]]; then
+      OK=1
+    else
+      SWAP_ERROR="Could not move the new file into place; original restored"
+      [[ -e "$FILE" ]] || mv -n "$HELD" "$FILE" ||
+        SWAP_ERROR="Could not move the new file into place; original is in $HELD"
+    fi
+  else
+    SWAP_ERROR="Could not move the original to $HELD"
+  fi
+  # Keep the journal entry while the library file is missing.
+  [[ -e "$FILE" ]] && rm -f "$JOURNAL"
+  (( SMT_MACHINE )) && trap 'smt_cleanup_on_signal' TERM INT
+
+  (( OK ))
+}
+
+# Transcode a single, already-scanned file in place. All metadata is passed in
+# (no probing here) and the function emits file_start/file_prog/file_done and
+# updates the counters. It always returns 0: a per-file failure must never abort
+# the caller (the legacy loop or a single daemon worker). Used by both
+# transcode_all (legacy serial run) and file mode (one daemon worker).
+#
+# Stage 1 encodes with VideoToolbox. If the result is too large (wants_stage2)
+# it is dropped and reported as "stage2_pending"; the daemon then queues the
+# file again with SMT_STAGE=2. Stage 2 encodes the original with x265 and keeps
+# that if it is a clear gain, else repeats the stage 1 encode if that was
+# smaller than the source, else keeps the original.
+transcode_one_file() {
+  local FILE="$1"
+  local LIBRARY="$2"
+  local CODEC="$3"
+  local RESOLUTION="$4"
+  local DURATION="$5"
+  local CURRENT="$6"
+  local TRANSCODE_TOTAL="$7"
+
+  local RELATIVE_PATH=""
+  local EXT=""
+  local MUXER=""
+  local TEMP=""
+  local ERROR_LOG=""
+  local ORIGINAL_SIZE=0
+  local ORIGINAL_MTIME=0
+  local OUTPUT_SIZE=0
+  local ENC_START=0
+  local REJECT=""
+  local ERROR=""
+  local SWAP_ERROR=""
+  local ATTEMPT=""
+  local STAGE="${SMT_STAGE:-1}"
+  local S1_SIZE="${SMT_S1_SIZE:-0}"
+  local -a EXTRA_ARGS
+  local -a ATTEMPTS
+
+  RELATIVE_PATH="$(relative_path "$FILE")"
+
+  EXT="$(printf '%s' "${FILE##*.}" | tr '[:upper:]' '[:lower:]')"
+
+  if ! select_muxer "$EXT"; then
+    SKIPPED_OTHER=$(( SKIPPED_OTHER + 1 ))
     finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
-      "FAILED: $REJECT: $RELATIVE_PATH"
-    emit file_done "status=failed" "size_before=$ORIGINAL_SIZE" \
-      "size_after=0" "decode=$LAST_DECODE_MODE" \
-      "enc=$(( SECONDS - ENC_START ))" \
-      "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
-      "path_b64=$(smt_b64 "$FILE")" \
-      "err_b64=$(smt_b64 "$REJECT")"
-    CURRENT_TEMP=""
-    CURRENT_ERROR_LOG=""
-    rm -f "$TEMP"
-    # Keep a non-empty log (software-decode run after hardware errors) for
-    # inspection; an empty one is just clutter in the library folder.
+      "SKIP: Unsupported container: $RELATIVE_PATH"
+    emit_done skipped_other 0
+    return 0
+  fi
+
+  # Write the temp output and error log in the SOURCE'S DIRECTORY (same
+  # filesystem, so the final rename stays atomic) but under a short, unique name.
+  # Appending a suffix to the source filename overflows the 255-byte filename
+  # limit for already-long names (e.g. multi-episode packs), which fails the
+  # ffmpeg stderr redirect with "file name too long" and aborts the encode. The
+  # PID keeps concurrent workers in the same folder from colliding.
+  local SRC_DIR="${FILE:h}"
+  TEMP="$SRC_DIR/.smt-$$.partial"
+  ERROR_LOG="$SRC_DIR/.smt-$$.error.log"
+
+  ORIGINAL_SIZE="$(stat -f '%z' "$FILE" 2>/dev/null || printf '0')"
+  ORIGINAL_MTIME="$(stat -f '%m' "$FILE" 2>/dev/null || printf '0')"
+  LAST_DECODE_MODE="-"
+  ENC_START=$SECONDS
+  CURRENT_TEMP="$TEMP"
+  CURRENT_ERROR_LOG="$ERROR_LOG"
+
+  ATTEMPTS=(videotoolbox)
+  if [[ "$STAGE" == "2" ]]; then
+    ATTEMPTS=(x265)
+    # The stage 1 result was discarded; repeat it only if x265 is no real gain
+    # and it is known to be smaller. Never re-encode an old stage 1 output
+    # (already HEVC) with VideoToolbox again.
+    if [[ "$S1_SIZE" == <-> && "$CODEC" != "hevc" ]] &&
+       (( S1_SIZE > 0 && S1_SIZE < ORIGINAL_SIZE )); then
+      ATTEMPTS+=(videotoolbox)
+    fi
+    plan_audio "$FILE"
+  fi
+
+  emit file_start "index=$CURRENT" "total=$TRANSCODE_TOTAL" \
+    "size_before=$ORIGINAL_SIZE" "codec=$CODEC" "res=$RESOLUTION" \
+    "dur=$DURATION" "encoder=${ATTEMPTS[1]}" \
+    "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
+    "path_b64=$(smt_b64 "$FILE")"
+
+  for ATTEMPT in "${ATTEMPTS[@]}"; do
+    ENCODER="$ATTEMPT"
+    ERROR=""
+    rm -f "$TEMP" "$ERROR_LOG"
+    emit file_encoder "encoder=$ENCODER"
+
+    show_progress $(( CURRENT - 1 )) "$TRANSCODE_TOTAL" \
+      "Encoding: $RELATIVE_PATH ($CODEC -> hevc, $RESOLUTION)"
+
+    if ! encode_with_fallback \
+      "$FILE" "$TEMP" "$MUXER" \
+      $(( CURRENT - 1 )) "$TRANSCODE_TOTAL" \
+      "Encoding: $RELATIVE_PATH ($CODEC -> hevc, $RESOLUTION)" \
+      "$DURATION" "$ERROR_LOG" \
+      "Retrying with software decode: $RELATIVE_PATH" \
+      "${EXTRA_ARGS[@]}"
+    then
+      ERROR="$(tail -c 800 "$ERROR_LOG" 2>/dev/null)"
+      [[ -n "$ERROR" ]] || ERROR="Encode error"
+      finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
+        "FAILED: Encode error ($ENCODER): $RELATIVE_PATH"
+      print_detail "        Error log: $ERROR_LOG"
+      continue
+    fi
+
+    OUTPUT_SIZE="$(stat -f '%z' "$TEMP" 2>/dev/null || printf '0')"
+
+    if [[ "$STAGE" != "2" ]] && wants_stage2 "$ORIGINAL_SIZE" "$OUTPUT_SIZE" "$DURATION"; then
+      finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
+        "STAGE 2: VideoToolbox output too large, queued for x265: $RELATIVE_PATH"
+      rm -f "$TEMP" "$ERROR_LOG"
+      emit_done stage2_pending "$OUTPUT_SIZE"
+      return 0
+    fi
+
+    # x265 has to be a clear gain over the source and beat stage 1. Checked
+    # before the expensive verification: this output is not going to be used.
+    if [[ "$ENCODER" == "x265" ]] && (( OUTPUT_SIZE > 0 )) && {
+         (( OUTPUT_SIZE * 100 > ORIGINAL_SIZE * (100 - ${SMT_STAGE2_GAIN_PCT:-15}) )) ||
+         { (( ${#ATTEMPTS} > 1 )) && (( OUTPUT_SIZE >= S1_SIZE )) }
+       }; then
+      finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
+        "SKIP: x265 output is no real gain: $RELATIVE_PATH"
+      continue
+    fi
+
+    if ! verify_output; then
+      ERROR="$REJECT"
+      finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
+        "FAILED: $REJECT: $RELATIVE_PATH"
+      continue
+    fi
+
+    (( OUTPUT_SIZE >= ORIGINAL_SIZE )) && continue
+
+    # Preserve permissions and modification timestamp where possible.
+    chmod "$(stat -f '%Lp' "$FILE")" "$TEMP" 2>/dev/null || true
+    touch -r "$FILE" "$TEMP" 2>/dev/null || true
+
+    if swap_in; then
+      ENCODED=$(( ENCODED + 1 ))
+      rm -f "$ERROR_LOG"
+      finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
+        "DONE: Replaced original ($ENCODER): $RELATIVE_PATH"
+      emit_done replaced "$OUTPUT_SIZE"
+      return 0
+    fi
+    ERROR="$SWAP_ERROR"
+    finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
+      "FAILED: $SWAP_ERROR: $RELATIVE_PATH"
+    break
+  done
+
+  rm -f "$TEMP"
+
+  if [[ -n "$ERROR" ]]; then
+    FAILED=$(( FAILED + 1 ))
+    emit_done failed 0 "$ERROR"
+    # Keep a non-empty log for inspection; an empty one is just clutter in the
+    # library folder.
     [[ -s "$ERROR_LOG" ]] || rm -f "$ERROR_LOG"
     return 0
   fi
 
-  OUTPUT_SIZE="$(stat -f '%z' "$TEMP")"
+  SKIPPED_LARGER=$(( SKIPPED_LARGER + 1 ))
+  finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
+    "SKIP: HEVC output is not smaller: $RELATIVE_PATH"
+  rm -f "$ERROR_LOG"
+  emit_done not_smaller "$OUTPUT_SIZE"
+  return 0
+}
 
-  if (( OUTPUT_SIZE >= ORIGINAL_SIZE )); then
-    SKIPPED_LARGER=$(( SKIPPED_LARGER + 1 ))
-    finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
-      "SKIP: HEVC output is not smaller: $RELATIVE_PATH"
-    emit file_done "status=not_smaller" "size_before=$ORIGINAL_SIZE" \
-      "size_after=$OUTPUT_SIZE" "decode=$LAST_DECODE_MODE" \
-      "enc=$(( SECONDS - ENC_START ))" \
-      "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
-      "path_b64=$(smt_b64 "$FILE")"
-    CURRENT_TEMP=""
-    CURRENT_ERROR_LOG=""
-    rm -f "$TEMP" "$ERROR_LOG"
-    return 0
-  fi
-
-  # Preserve permissions and modification timestamp where possible.
-  chmod "$(stat -f '%Lp' "$FILE")" "$TEMP" 2>/dev/null || true
-  touch -r "$FILE" "$TEMP" 2>/dev/null || true
-
-  if mv -f "$TEMP" "$FILE"; then
-    ENCODED=$(( ENCODED + 1 ))
-    rm -f "$ERROR_LOG"
-    finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
-      "DONE: Replaced original: $RELATIVE_PATH"
-    emit file_done "status=replaced" "size_before=$ORIGINAL_SIZE" \
-      "size_after=$OUTPUT_SIZE" "decode=$LAST_DECODE_MODE" \
-      "enc=$(( SECONDS - ENC_START ))" \
-      "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
-      "path_b64=$(smt_b64 "$FILE")"
-  else
-    FAILED=$(( FAILED + 1 ))
-    finish_item "$CURRENT" "$TRANSCODE_TOTAL" \
-      "FAILED: Could not replace original: $RELATIVE_PATH"
-    emit file_done "status=failed" "size_before=$ORIGINAL_SIZE" \
-      "size_after=$OUTPUT_SIZE" "decode=$LAST_DECODE_MODE" \
-      "enc=$(( SECONDS - ENC_START ))" \
-      "rel_b64=$(smt_b64 "$RELATIVE_PATH")" \
-      "path_b64=$(smt_b64 "$FILE")" \
-      "err_b64=$(smt_b64 "Could not replace original file")"
-    rm -f "$TEMP"
-  fi
+# Report the outcome of the file transcode_one_file is working on and forget its
+# temp files: emit_done STATUS SIZE_AFTER [ERROR].
+emit_done() {
+  local -a FIELDS
+  FIELDS=("status=$1" "size_before=${ORIGINAL_SIZE:-0}" "size_after=$2"
+    "decode=$LAST_DECODE_MODE" "enc=$(( SECONDS - ENC_START ))"
+    "encoder=$ENCODER"
+    "rel_b64=$(smt_b64 "$RELATIVE_PATH")" "path_b64=$(smt_b64 "$FILE")")
+  [[ -n "${3:-}" ]] && FIELDS+=("err_b64=$(smt_b64 "$3")")
+  emit file_done "${FIELDS[@]}"
   CURRENT_TEMP=""
   CURRENT_ERROR_LOG=""
-  return 0
 }
 
 transcode_all() {

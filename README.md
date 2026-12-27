@@ -83,8 +83,8 @@ a small web UI to start, stop, and schedule runs, configure libraries (each with
 its own quality), run several transcodes in parallel, and watch live progress. Every
 processed file is logged to
 SQLite: path, size before/after, space saved, whether it was replaced (only when
-the HEVC output is smaller), the decode path used (hardware/software), and the
-encode time.
+the HEVC output is smaller), the decode path used (hardware/software), the
+encoder, and the encode time.
 
 It is built on [Bun](https://bun.sh) with zero external dependencies — Bun's
 built-in HTTP server, `bun:sqlite`, and process spawning. The service simply
@@ -131,13 +131,87 @@ network, so keep it on a trusted LAN.
 * The dashboard shows live per-file progress, projected time left and savings for the
   active run, lifetime space saved, recent files, and past runs.
 
+### Stage 2: x265 for grainy sources
+
+VideoToolbox handles film grain badly: grainy Blu-ray remuxes often come out
+larger than the source. The service (not the plain CLI) therefore has a second
+stage:
+
+1. A file is encoded with VideoToolbox as usual. If that saves less than 30 %, or
+   the result is still above 8 Mbps in total, the result is dropped and the file
+   goes to the stage 2 queue. Sources of 6 Mbps or less (at 1080p, 3.3 Mbps at
+   720p) never do.
+2. Stage 2 encodes the original with `libx265` (medium, CRF 24, 10-bit). It is
+   used if it saves at least 15 % and is smaller than the stage 1 result.
+   Otherwise the stage 1 result is used if that was smaller than the source, else
+   the original stays.
+
+In TV libraries (recognised by their path, e.g. `TV-Shows`), stage 2 also converts
+DTS-HD MA audio to E-AC-3 640k, 7.1 becoming 5.1. All other audio is copied,
+including Atmos and DTS:X.
+
+After its stage 2 attempt a file is settled and not tried again unless it changes
+on disk. An attempt that ends in an error is repeated once. Files that stage 1
+handled before stage 2 existed get one attempt too: those kept as "not smaller",
+and those replaced at q80 or higher that saved less than 30 % and are still above
+8 Mbps.
+
+Stage 2 runs next to the regular queue with its own two slots, at low CPU
+priority, so a backlog does not hold up new files. A scheduled run starts no new
+x265 encode after 6 hours, and any run stops starting them at the next scheduled
+time. The rest continues in the next run. Files on the priority list go first,
+then files that are new in this run, then the backlog in random order.
+
+### Replaced originals
+
+The service does not delete an original when it replaces it, because that would
+break playback for anyone streaming the file. It moves it to
+`/Volumes/Bulk/.smt-originals/<path within the library>` and deletes it there
+after 3 days. Anything else you put in that folder is deleted by the same rule,
+counted from when the service first sees it. The folder must be on the same volume
+as the libraries and outside of them. Set `originalsDir` to `""` to overwrite
+originals right away.
+
+### Advanced settings
+
+These have no field in the web UI. Edit `config.json`, then restart the service
+(it reads the file only at startup). Missing keys use these defaults:
+
+```json
+{
+  "stage2": {
+    "concurrency": 2,
+    "minSavedPct": 30,
+    "maxKbps": 8000,
+    "minSourceKbps1080": 6000,
+    "gainPct": 15,
+    "hours": 6,
+    "tvPathPattern": "(^|/)(tv|tv[-_ ]?shows?|shows|series)(/|$)"
+  },
+  "priority": [
+    { "path": "Friends", "from": "S02E13" },
+    { "path": "Friends", "to": "S02E12" }
+  ],
+  "originalsDir": "/Volumes/Bulk/.smt-originals",
+  "originalsKeepDays": 3
+}
+```
+
+`stage2.concurrency` can be 0 (off), 1 or 2. Each `priority` entry is a folder
+within a library, optionally limited to a range of episodes, which run in episode
+order.
+
 ### Where data lives
 
 `~/Library/Application Support/simple-media-transcoder/`
 
 * `config.json` — port, default quality, schedule
-* `smt.db` — SQLite history (runs, files, libraries)
+* `smt.db` — SQLite history (runs, files with stage and encoder, libraries, and
+  the originals waiting for deletion)
 * `run.log` — service and run output
+
+Set `SMT_DATA_DIR` to run a second instance with its own config and database, for
+example for testing.
 
 ### Run in the foreground (without installing)
 
